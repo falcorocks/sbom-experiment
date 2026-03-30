@@ -10,13 +10,14 @@ RUN openssl genpkey -algorithm ed25519 -outform PEM -out /tmp/witness-key.pem &&
     openssl pkey -in /tmp/witness-key.pem -pubout > /tmp/witness-pub.pem
 
 WORKDIR /src
-COPY Cargo.toml ./
-COPY src/ src/
+COPY .git .git
+COPY rust-app/Cargo.toml rust-app/Cargo.toml
+COPY rust-app/src/ rust-app/src/
+WORKDIR /src/rust-app
 RUN witness run \
     --step build \
     --signer-file-key-path /tmp/witness-key.pem \
     -o /tmp/build-attestation.json \
-    -a environment \
     -- \
     cargo build --release
 
@@ -24,7 +25,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 ca-certificates && \
     rm -rf /var/lib/apt/lists/*
-COPY --from=builder /src/target/release/rust-app /usr/local/bin/rust-app
+COPY --from=builder /src/rust-app/target/release/rust-app /usr/local/bin/rust-app
 COPY --from=builder /tmp/build-attestation.json /var/attestations/build.json
 COPY --from=builder /tmp/witness-pub.pem /var/attestations/witness-pub.pem
 ENTRYPOINT ["rust-app"]

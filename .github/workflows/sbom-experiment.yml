@@ -13,13 +13,10 @@ jobs:
       matrix:
         image:
           - name: go-app
-            context: go-app
             dockerfile: go-app/Dockerfile
           - name: rust-app
-            context: rust-app
             dockerfile: rust-app/Dockerfile
           - name: rust-app-auditable
-            context: rust-app
             dockerfile: rust-app/Dockerfile.auditable
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +25,7 @@ jobs:
         run: |
           docker build -t ${{ matrix.image.name }}:latest \
             -f ${{ matrix.image.dockerfile }} \
-            ${{ matrix.image.context }}
+            .
 
       - name: Save image
         run: docker save ${{ matrix.image.name }}:latest -o ${{ matrix.image.name }}.tar

@@ -10,14 +10,14 @@ RUN openssl genpkey -algorithm ed25519 -outform PEM -out /tmp/witness-key.pem &&
     openssl pkey -in /tmp/witness-key.pem -pubout > /tmp/witness-pub.pem
 
 WORKDIR /src
-COPY go.mod go.sum ./
+COPY .git .git
+COPY go-app/ go-app/
+WORKDIR /src/go-app
 RUN go mod download
-COPY . .
 RUN witness run \
     --step build \
     --signer-file-key-path /tmp/witness-key.pem \
     -o /tmp/build-attestation.json \
-    -a environment \
     -- \
     go build -o /go-app .
 
