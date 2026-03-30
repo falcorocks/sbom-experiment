@@ -41,16 +41,27 @@ jobs:
 
   scan:
     needs: build-images
+    if: always()
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         image: [go-app, rust-app, rust-app-auditable]
     steps:
       - uses: actions/download-artifact@v4
+        id: download
         with:
           name: image-${{ matrix.image }}
+        continue-on-error: true
+
+      - name: Skip if image not built
+        if: steps.download.outcome == 'failure'
+        run: |
+          echo "Image ${{ matrix.image }} was not built, skipping scan"
+          exit 1
 
       - name: Load image
+        if: steps.download.outcome == 'success'
         run: docker load -i ${{ matrix.image }}.tar
 
       - name: Extract built-in metadata
@@ -121,6 +132,7 @@ jobs:
 
   summarize:
     needs: scan
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
