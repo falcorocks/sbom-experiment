@@ -17,6 +17,7 @@ RUN witness run \
     --step build \
     --signer-file-key-path /tmp/witness-key.pem \
     -o /tmp/build-attestation.json \
+    -a environment \
     -- \
     go build -o /go-app .
 
