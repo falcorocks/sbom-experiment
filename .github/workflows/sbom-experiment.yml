@@ -1,0 +1,198 @@
+name: SBOM Experiment
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-images:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image:
+          - name: go-app
+            context: go-app
+            dockerfile: go-app/Dockerfile
+          - name: rust-app
+            context: rust-app
+            dockerfile: rust-app/Dockerfile
+          - name: rust-app-auditable
+            context: rust-app
+            dockerfile: rust-app/Dockerfile.auditable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: |
+          docker build -t ${{ matrix.image.name }}:latest \
+            -f ${{ matrix.image.dockerfile }} \
+            ${{ matrix.image.context }}
+
+      - name: Save image
+        run: docker save ${{ matrix.image.name }}:latest -o ${{ matrix.image.name }}.tar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.image.name }}
+          path: ${{ matrix.image.name }}.tar
+          retention-days: 1
+
+  scan:
+    needs: build-images
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: [go-app, rust-app, rust-app-auditable]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-${{ matrix.image }}
+
+      - name: Load image
+        run: docker load -i ${{ matrix.image }}.tar
+
+      - name: Extract built-in metadata
+        run: |
+          mkdir -p results/${{ matrix.image }}
+          container_id=$(docker create ${{ matrix.image }}:latest)
+
+          if [[ "${{ matrix.image }}" == "go-app" ]]; then
+            docker cp "$container_id:/usr/local/bin/go-app" ./binary
+            go version -m ./binary > results/${{ matrix.image }}/buildinfo.txt 2>&1 || true
+          fi
+
+          if [[ "${{ matrix.image }}" == rust-app* ]]; then
+            docker cp "$container_id:/usr/local/bin/rust-app" ./binary
+            # Check if .dep-v0 section exists (cargo-auditable)
+            objdump -h ./binary 2>/dev/null | grep -q '\.dep-v0' && \
+              echo "cargo-auditable section found" > results/${{ matrix.image }}/auditable-check.txt || \
+              echo "no cargo-auditable section" > results/${{ matrix.image }}/auditable-check.txt
+          fi
+
+          # List dynamically linked libraries
+          docker run --rm --entrypoint ldd ${{ matrix.image }}:latest \
+            /usr/local/bin/$(echo ${{ matrix.image }} | sed 's/-auditable//') \
+            > results/${{ matrix.image }}/ldd.txt 2>&1 || true
+
+          docker rm "$container_id"
+
+      - name: Trivy SBOM
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image \
+            --format cyclonedx \
+            --scanners vuln \
+            ${{ matrix.image }}:latest \
+            > results/${{ matrix.image }}/trivy-sbom.json 2>results/${{ matrix.image }}/trivy-stderr.txt || true
+
+      - name: Grype SBOM (via Syft)
+        run: |
+          # Syft generates the SBOM, Grype consumes it
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            anchore/syft:latest \
+            ${{ matrix.image }}:latest \
+            -o cyclonedx-json \
+            > results/${{ matrix.image }}/syft-sbom.json 2>results/${{ matrix.image }}/syft-stderr.txt || true
+
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            anchore/grype:latest \
+            ${{ matrix.image }}:latest \
+            -o json \
+            > results/${{ matrix.image }}/grype-vulns.json 2>results/${{ matrix.image }}/grype-stderr.txt || true
+
+      - name: Docker Scout SBOM
+        run: |
+          # Scout requires login; use the SBOM subcommand
+          docker scout sbom --format list ${{ matrix.image }}:latest \
+            > results/${{ matrix.image }}/scout-sbom.txt 2>results/${{ matrix.image }}/scout-stderr.txt || true
+          docker scout sbom --format spdx ${{ matrix.image }}:latest \
+            > results/${{ matrix.image }}/scout-sbom.json 2>results/${{ matrix.image }}/scout-stderr2.txt || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.image }}
+          path: results/${{ matrix.image }}/
+          retention-days: 30
+
+  summarize:
+    needs: scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results/
+          merge-multiple: false
+
+      - name: Generate summary
+        run: |
+          echo "# SBOM Experiment Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## Images scanned" >> $GITHUB_STEP_SUMMARY
+          echo "- **go-app**: Go binary with CGO + OpenSSL" >> $GITHUB_STEP_SUMMARY
+          echo "- **rust-app**: Rust binary (standard build)" >> $GITHUB_STEP_SUMMARY
+          echo "- **rust-app-auditable**: Rust binary (cargo-auditable)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          for dir in results/results-*/; do
+            image=$(basename "$dir" | sed 's/results-//')
+            echo "## $image" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+
+            if [[ -f "$dir/buildinfo.txt" ]]; then
+              echo "### Go buildinfo" >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+              cat "$dir/buildinfo.txt" >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+            fi
+
+            if [[ -f "$dir/auditable-check.txt" ]]; then
+              echo "### cargo-auditable check" >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+              cat "$dir/auditable-check.txt" >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+            fi
+
+            if [[ -f "$dir/ldd.txt" ]]; then
+              echo "### Linked libraries (ldd)" >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+              cat "$dir/ldd.txt" >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+            fi
+
+            echo "### Scanner results" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+
+            for scanner in trivy syft scout; do
+              sbom_file=$(ls "$dir/${scanner}-sbom"* 2>/dev/null | head -1)
+              if [[ -n "$sbom_file" && -s "$sbom_file" ]]; then
+                if [[ "$sbom_file" == *.json ]]; then
+                  count=$(jq -r '.components | length // 0' "$sbom_file" 2>/dev/null || echo "parse error")
+                  echo "- **$scanner**: $count components" >> $GITHUB_STEP_SUMMARY
+                else
+                  count=$(wc -l < "$sbom_file" | tr -d ' ')
+                  echo "- **$scanner**: $count lines" >> $GITHUB_STEP_SUMMARY
+                fi
+              else
+                stderr_file="$dir/${scanner}-stderr.txt"
+                if [[ -f "$stderr_file" && -s "$stderr_file" ]]; then
+                  echo "- **$scanner**: failed (see stderr artifact)" >> $GITHUB_STEP_SUMMARY
+                else
+                  echo "- **$scanner**: no output" >> $GITHUB_STEP_SUMMARY
+                fi
+              fi
+            done
+
+            if [[ -f "$dir/grype-vulns.json" && -s "$dir/grype-vulns.json" ]]; then
+              vuln_count=$(jq -r '.matches | length // 0' "$dir/grype-vulns.json" 2>/dev/null || echo "parse error")
+              echo "- **grype vulnerabilities**: $vuln_count matches" >> $GITHUB_STEP_SUMMARY
+            fi
+
+            echo "" >> $GITHUB_STEP_SUMMARY
+          done
