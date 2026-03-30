@@ -1,15 +1,30 @@
 FROM golang:1.24-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libssl-dev pkg-config
+    libssl-dev pkg-config openssl
+
+ARG WITNESS_VERSION=0.10.2
+ADD https://github.com/in-toto/witness/releases/download/v${WITNESS_VERSION}/witness_${WITNESS_VERSION}_linux_amd64.tar.gz /tmp/witness.tar.gz
+RUN tar -xzf /tmp/witness.tar.gz -C /usr/local/bin witness && rm /tmp/witness.tar.gz
+
+RUN openssl genpkey -algorithm ed25519 -outform PEM -out /tmp/witness-key.pem && \
+    openssl pkey -in /tmp/witness-key.pem -pubout > /tmp/witness-pub.pem
+
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=1 go build -o /go-app .
+RUN witness run \
+    --step build \
+    --signer-file-key-path /tmp/witness-key.pem \
+    -o /tmp/build-attestation.json \
+    -- \
+    go build -o /go-app .
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=builder /go-app /usr/local/bin/go-app
+COPY --from=builder /tmp/build-attestation.json /var/attestations/build.json
+COPY --from=builder /tmp/witness-pub.pem /var/attestations/witness-pub.pem
 ENTRYPOINT ["go-app"]

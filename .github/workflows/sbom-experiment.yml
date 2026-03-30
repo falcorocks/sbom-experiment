@@ -166,146 +166,87 @@ jobs:
           retention-days: 30
 
   witness-attest:
+    needs: build-images
+    if: always()
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        image:
-          - name: go-app
-            context: go-app
-            dockerfile: go-app/Dockerfile
-          - name: rust-app
-            context: rust-app
-            dockerfile: rust-app/Dockerfile
-          - name: rust-app-auditable
-            context: rust-app
-            dockerfile: rust-app/Dockerfile.auditable
+        image: [go-app, rust-app, rust-app-auditable]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        id: download
+        with:
+          name: image-${{ matrix.image }}
+        continue-on-error: true
 
-      - name: Install witness
-        uses: testifysec/witness-install-action@v0.1.2
-
-      - name: Generate signing key
+      - name: Skip if image not built
+        if: steps.download.outcome == 'failure'
         run: |
-          openssl genpkey -algorithm ed25519 -outform PEM -out witness-key.pem
-          openssl pkey -in witness-key.pem -pubout > witness-pub.pem
+          echo "Image ${{ matrix.image }} was not built, skipping"
+          exit 1
 
-      - name: Build image with witness attestation
+      - name: Load image and extract attestation
         run: |
-          mkdir -p attestations/${{ matrix.image.name }}
-          witness run \
-            --step build-${{ matrix.image.name }} \
-            --signer-file-key-path witness-key.pem \
-            -o attestations/${{ matrix.image.name }}/build.json \
-            -a slsa \
-            -- \
-            docker build -t ${{ matrix.image.name }}:latest \
-              -f ${{ matrix.image.dockerfile }} \
-              ${{ matrix.image.context }}
+          docker load -i ${{ matrix.image }}.tar
+          mkdir -p attestations/${{ matrix.image }}
+          container_id=$(docker create ${{ matrix.image }}:latest)
+          docker cp "$container_id:/var/attestations/build.json" attestations/${{ matrix.image }}/build.json
+          docker cp "$container_id:/var/attestations/witness-pub.pem" attestations/${{ matrix.image }}/witness-pub.pem
 
-      - name: Save image
-        run: docker save ${{ matrix.image.name }}:latest -o ${{ matrix.image.name }}.tar
-
-      - name: Generate SBOM with witness attestation
-        run: |
-          docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock \
-            anchore/syft:latest \
-            ${{ matrix.image.name }}:latest \
-            -o cyclonedx-json \
-            > attestations/${{ matrix.image.name }}/sbom.cdx.json 2>/dev/null
-
-          witness run \
-            --step sbom-${{ matrix.image.name }} \
-            --signer-file-key-path witness-key.pem \
-            -o attestations/${{ matrix.image.name }}/sbom-attestation.json \
-            -- \
-            cat attestations/${{ matrix.image.name }}/sbom.cdx.json
+          binary_name=$(echo ${{ matrix.image }} | sed 's/-auditable//')
+          docker cp "$container_id:/usr/local/bin/$binary_name" attestations/${{ matrix.image }}/binary
+          docker rm "$container_id"
 
       - name: Inspect attestation contents
         run: |
-          echo "=== Build attestation predicateType ===" > attestations/${{ matrix.image.name }}/summary.txt
-          cat attestations/${{ matrix.image.name }}/build.json | \
+          echo "=== Attestation predicateType ===" > attestations/${{ matrix.image }}/summary.txt
+          cat attestations/${{ matrix.image }}/build.json | \
             jq -r '.payload' | base64 -d | \
-            jq '.predicateType' >> attestations/${{ matrix.image.name }}/summary.txt 2>/dev/null || true
+            jq '.predicateType' >> attestations/${{ matrix.image }}/summary.txt 2>/dev/null || true
 
-          echo "" >> attestations/${{ matrix.image.name }}/summary.txt
-          echo "=== Build attestation subjects ===" >> attestations/${{ matrix.image.name }}/summary.txt
-          cat attestations/${{ matrix.image.name }}/build.json | \
+          echo "" >> attestations/${{ matrix.image }}/summary.txt
+          echo "=== Subjects (products with hashes) ===" >> attestations/${{ matrix.image }}/summary.txt
+          cat attestations/${{ matrix.image }}/build.json | \
             jq -r '.payload' | base64 -d | \
-            jq '.subject' >> attestations/${{ matrix.image.name }}/summary.txt 2>/dev/null || true
+            jq '.subject' >> attestations/${{ matrix.image }}/summary.txt 2>/dev/null || true
 
-          echo "" >> attestations/${{ matrix.image.name }}/summary.txt
-          echo "=== Build attestation materials ===" >> attestations/${{ matrix.image.name }}/summary.txt
-          cat attestations/${{ matrix.image.name }}/build.json | \
+          echo "" >> attestations/${{ matrix.image }}/summary.txt
+          echo "=== Materials (source files observed) ===" >> attestations/${{ matrix.image }}/summary.txt
+          cat attestations/${{ matrix.image }}/build.json | \
             jq -r '.payload' | base64 -d | \
-            jq '.predicate.attestations[] | select(.type | contains("material")) | .attestation' \
-            >> attestations/${{ matrix.image.name }}/summary.txt 2>/dev/null || true
+            jq '[.predicate.attestations[]
+                 | select(.type | contains("material"))
+                 | .attestation
+                 | to_entries[]
+                 | .key] | sort' \
+            >> attestations/${{ matrix.image }}/summary.txt 2>/dev/null || true
 
-          echo "" >> attestations/${{ matrix.image.name }}/summary.txt
-          echo "=== Build attestation products ===" >> attestations/${{ matrix.image.name }}/summary.txt
-          cat attestations/${{ matrix.image.name }}/build.json | \
+          echo "" >> attestations/${{ matrix.image }}/summary.txt
+          echo "=== Products (files created/modified) ===" >> attestations/${{ matrix.image }}/summary.txt
+          cat attestations/${{ matrix.image }}/build.json | \
             jq -r '.payload' | base64 -d | \
-            jq '.predicate.attestations[] | select(.type | contains("product")) | .attestation' \
-            >> attestations/${{ matrix.image.name }}/summary.txt 2>/dev/null || true
+            jq '[.predicate.attestations[]
+                 | select(.type | contains("product"))
+                 | .attestation.Products
+                 | to_entries[]
+                 | {key: .key, mime: .value.mime_type}]' \
+            >> attestations/${{ matrix.image }}/summary.txt 2>/dev/null || true
 
-          echo "" >> attestations/${{ matrix.image.name }}/summary.txt
-          echo "=== SBOM attestation predicateType ===" >> attestations/${{ matrix.image.name }}/summary.txt
-          cat attestations/${{ matrix.image.name }}/sbom-attestation.json | \
+          echo "" >> attestations/${{ matrix.image }}/summary.txt
+          echo "=== Command executed ===" >> attestations/${{ matrix.image }}/summary.txt
+          cat attestations/${{ matrix.image }}/build.json | \
             jq -r '.payload' | base64 -d | \
-            jq '.predicateType' >> attestations/${{ matrix.image.name }}/summary.txt 2>/dev/null || true
-
-          echo "" >> attestations/${{ matrix.image.name }}/summary.txt
-          echo "=== SBOM component count ===" >> attestations/${{ matrix.image.name }}/summary.txt
-          jq '.components | length' attestations/${{ matrix.image.name }}/sbom.cdx.json \
-            >> attestations/${{ matrix.image.name }}/summary.txt 2>/dev/null || true
-
-      - name: Create witness policy
-        run: |
-          KEY_ID=$(sha256sum witness-pub.pem | awk '{print $1}')
-          B64_KEY=$(base64 -w 0 < witness-pub.pem)
-          cat > attestations/${{ matrix.image.name }}/policy.json <<POLICY
-          {
-            "expires": "2027-01-01T00:00:00Z",
-            "steps": {
-              "build-${{ matrix.image.name }}": {
-                "name": "build-${{ matrix.image.name }}",
-                "attestations": [
-                  {"type": "https://witness.dev/attestations/material/v0.1", "regopolicies": []},
-                  {"type": "https://witness.dev/attestations/product/v0.1", "regopolicies": []},
-                  {"type": "https://witness.dev/attestations/command-run/v0.1", "regopolicies": []}
-                ],
-                "functionaries": [{"publickeyid": "${KEY_ID}"}]
-              }
-            },
-            "publickeys": {
-              "${KEY_ID}": {
-                "keyid": "${KEY_ID}",
-                "key": "${B64_KEY}"
-              }
-            }
-          }
-          POLICY
-
-          witness sign \
-            -f attestations/${{ matrix.image.name }}/policy.json \
-            --signer-file-key-path witness-key.pem \
-            --outfile attestations/${{ matrix.image.name }}/policy-signed.json
-
-      - name: Verify build attestation against policy
-        run: |
-          witness verify \
-            -p attestations/${{ matrix.image.name }}/policy-signed.json \
-            -a attestations/${{ matrix.image.name }}/build.json \
-            -k witness-pub.pem \
-            -f ${{ matrix.image.name }}.tar \
-            2>&1 | tee attestations/${{ matrix.image.name }}/verify-result.txt || true
+            jq '.predicate.attestations[]
+                | select(.type | contains("command-run"))
+                | .attestation.cmd' \
+            >> attestations/${{ matrix.image }}/summary.txt 2>/dev/null || true
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: witness-${{ matrix.image.name }}
-          path: attestations/${{ matrix.image.name }}/
+          name: witness-${{ matrix.image }}
+          path: attestations/${{ matrix.image }}/
           retention-days: 30
 
   summarize:
