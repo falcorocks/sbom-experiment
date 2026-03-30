@@ -93,15 +93,13 @@ jobs:
         run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
-            aquasec/trivy:latest image \
+            aquasecurity/trivy:latest image \
             --format cyclonedx \
-            --scanners vuln \
             ${{ matrix.image }}:latest \
             > results/${{ matrix.image }}/trivy-sbom.json 2>results/${{ matrix.image }}/trivy-stderr.txt || true
 
-      - name: Grype SBOM (via Syft)
+      - name: Syft SBOM
         run: |
-          # Syft generates the SBOM, Grype consumes it
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             anchore/syft:latest \
@@ -109,6 +107,8 @@ jobs:
             -o cyclonedx-json \
             > results/${{ matrix.image }}/syft-sbom.json 2>results/${{ matrix.image }}/syft-stderr.txt || true
 
+      - name: Grype vulnerability scan
+        run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             anchore/grype:latest \
@@ -116,18 +116,53 @@ jobs:
             -o json \
             > results/${{ matrix.image }}/grype-vulns.json 2>results/${{ matrix.image }}/grype-stderr.txt || true
 
-      - name: Docker Scout SBOM
-        run: |
-          # Scout requires login; use the SBOM subcommand
-          docker scout sbom --format list ${{ matrix.image }}:latest \
-            > results/${{ matrix.image }}/scout-sbom.txt 2>results/${{ matrix.image }}/scout-stderr.txt || true
-          docker scout sbom --format spdx ${{ matrix.image }}:latest \
-            > results/${{ matrix.image }}/scout-sbom.json 2>results/${{ matrix.image }}/scout-stderr2.txt || true
-
       - uses: actions/upload-artifact@v4
         with:
           name: results-${{ matrix.image }}
           path: results/${{ matrix.image }}/
+          retention-days: 30
+
+  test:
+    needs: scan
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: pip install -r requirements.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results/
+          merge-multiple: false
+        continue-on-error: true
+
+      - name: Run hypothesis tests
+        run: RESULTS_DIR=results pytest tests/ -v --tb=short --no-header
+        continue-on-error: true
+
+      - name: Test summary
+        if: always()
+        run: |
+          echo "## Test Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          RESULTS_DIR=results pytest tests/ -v --tb=line --no-header 2>&1 | \
+            tee test-output.txt || true
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          cat test-output.txt >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: test-output.txt
           retention-days: 30
 
   witness-attest:
@@ -149,9 +184,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install witness
-        uses: testifysec/witness-install-action@v0
-        with:
-          version: 0.9.2
+        uses: testifysec/witness-install-action@v0.1.2
 
       - name: Generate signing key
         run: |
@@ -276,7 +309,7 @@ jobs:
           retention-days: 30
 
   summarize:
-    needs: [scan, witness-attest]
+    needs: [scan, test, witness-attest]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -334,7 +367,7 @@ jobs:
             echo "### Scanner results" >> $GITHUB_STEP_SUMMARY
             echo "" >> $GITHUB_STEP_SUMMARY
 
-            for scanner in trivy syft scout; do
+            for scanner in trivy syft; do
               sbom_file=$(ls "$dir/${scanner}-sbom"* 2>/dev/null | head -1)
               if [[ -n "$sbom_file" && -s "$sbom_file" ]]; then
                 if [[ "$sbom_file" == *.json ]]; then
