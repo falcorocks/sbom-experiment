@@ -4,13 +4,18 @@ SBOM accuracy tests for the build vs scan experiment.
 These tests codify the hypotheses from the research issue and verify them
 against actual scan results. They run after the scan job produces artifacts.
 
+Runtime images use chainguard/glibc-dynamic (Wolfi-based, ~7 apk packages).
+OpenSSL is copied from the builder stage, not installed via a package manager.
+
 Hypotheses under test:
   H1: Built-in mechanisms are precise about language dependencies.
   H2: Built-in mechanisms are blind to C/system libraries.
-  H3: Image scanners detect C/system libraries from the base image.
+  H3: Image scanners detect system packages from the base image (apk).
   H4: Image scanners detect Go modules (via debug/buildinfo).
   H5: Image scanners cannot detect Rust crates without cargo-auditable.
   H6: Image scanners detect Rust crates when cargo-auditable is used.
+  H7: Manually copied libraries are invisible to scanners.
+  H8: Minimal images dramatically reduce false positive surface.
 """
 
 import json
@@ -109,24 +114,37 @@ class TestBuiltinCBlindSpot:
 
 
 # ---------------------------------------------------------------------------
-# H3: Image scanners detect C/system libraries from the base image
+# H3: Image scanners detect system packages from the base image
 # ---------------------------------------------------------------------------
 
-class TestScannerFindsSystemLibraries:
-    """Scanners should find Debian packages including OpenSSL."""
+class TestScannerFindsSystemPackages:
+    """Scanners should find apk packages from the Chainguard base image."""
 
     @pytest.mark.parametrize("image", ["go-app", "rust-app", "rust-app-auditable"])
-    def test_syft_finds_libssl_deb_package(self, image):
-        deb_purls = get_purls_by_type(image, "syft", "pkg:deb/")
-        ssl_purls = [p for p in deb_purls if "libssl" in p or "openssl" in p]
-        assert len(ssl_purls) > 0, f"Syft did not find OpenSSL packages in {image}"
+    def test_syft_finds_apk_packages(self, image):
+        apk_purls = get_purls_by_type(image, "syft", "pkg:apk/")
+        assert len(apk_purls) > 0, f"Syft did not find any apk packages in {image}"
 
     @pytest.mark.parametrize("image", ["go-app", "rust-app", "rust-app-auditable"])
-    def test_syft_finds_many_deb_packages(self, image):
-        """Base image should contribute many Debian packages to the SBOM."""
+    def test_syft_finds_glibc(self, image):
+        apk_purls = get_purls_by_type(image, "syft", "pkg:apk/")
+        glibc_purls = [p for p in apk_purls if "glibc" in p]
+        assert len(glibc_purls) > 0, "Syft did not find glibc in Chainguard base image"
+
+    @pytest.mark.parametrize("image", ["go-app", "rust-app", "rust-app-auditable"])
+    def test_syft_finds_few_system_packages(self, image):
+        """Chainguard glibc-dynamic has ~7 packages, not thousands."""
+        apk_purls = get_purls_by_type(image, "syft", "pkg:apk/")
+        assert len(apk_purls) < 30, (
+            f"Expected minimal package set in {image}, got {len(apk_purls)}"
+        )
+
+    @pytest.mark.parametrize("image", ["go-app", "rust-app", "rust-app-auditable"])
+    def test_no_debian_packages(self, image):
+        """Chainguard images use apk/Wolfi, not dpkg/Debian."""
         deb_purls = get_purls_by_type(image, "syft", "pkg:deb/")
-        assert len(deb_purls) > 50, (
-            f"Expected many Debian packages in {image}, got {len(deb_purls)}"
+        assert len(deb_purls) == 0, (
+            f"Found {len(deb_purls)} Debian packages in a Chainguard image"
         )
 
 
@@ -170,14 +188,13 @@ class TestRustStandardBuildOpaque:
         )
 
     def test_syft_finds_no_rustbinary_purls(self):
-        """Trivy historically generated pkg:rustbinary/ but Syft should not."""
         rust_purls = get_purls_by_type("rust-app", "syft", "pkg:rustbinary/")
         assert len(rust_purls) == 0
 
     def test_syft_still_finds_system_packages(self):
-        """Even without crate visibility, system packages should be found."""
-        deb_purls = get_purls_by_type("rust-app", "syft", "pkg:deb/")
-        assert len(deb_purls) > 50
+        """Even without crate visibility, Chainguard apk packages should be found."""
+        apk_purls = get_purls_by_type("rust-app", "syft", "pkg:apk/")
+        assert len(apk_purls) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -224,27 +241,71 @@ class TestRustAuditableBuildVisible:
 
 
 # ---------------------------------------------------------------------------
-# Cross-cutting: false positive surface from base image
+# H7: Manually copied libraries are invisible to scanners
 # ---------------------------------------------------------------------------
 
-class TestFalsePositiveSurface:
-    """Scanner component counts should be dominated by base image packages,
-    not by actual application dependencies."""
+class TestCopiedLibrariesInvisible:
+    """OpenSSL was COPY'd from the builder, not installed via apk.
+    Scanners rely on package databases, so they should miss it entirely."""
 
-    def test_deb_packages_dominate_go_sbom(self):
-        all_purls = get_purls("go-app", "syft")
-        deb_purls = [p for p in all_purls if p.startswith("pkg:deb/")]
-        go_purls = [p for p in all_purls if p.startswith("pkg:golang/")]
-        assert len(deb_purls) > len(go_purls) * 10, (
-            f"Expected Debian packages to vastly outnumber Go modules. "
-            f"deb={len(deb_purls)}, go={len(go_purls)}"
+    @pytest.mark.parametrize("image", ["go-app", "rust-app", "rust-app-auditable"])
+    def test_binary_needs_libcrypto(self, image):
+        """The binary genuinely requires libcrypto (confirmed via readelf)."""
+        text = load_text(image, "ldd.txt")
+        assert "libcrypto" in text
+
+    @pytest.mark.parametrize("image", ["go-app", "rust-app", "rust-app-auditable"])
+    def test_scanner_misses_openssl_system_package(self, image):
+        """No apk or deb PURL for openssl/libssl should exist."""
+        all_purls = get_purls(image, "syft")
+        system_ssl = [
+            p for p in all_purls
+            if (p.startswith("pkg:apk/") or p.startswith("pkg:deb/"))
+            and ("libssl" in p or "openssl" in p)
+        ]
+        assert len(system_ssl) == 0, (
+            f"Scanner found OpenSSL as a system package despite manual COPY: "
+            f"{system_ssl}"
         )
 
-    def test_deb_packages_dominate_rust_sbom(self):
+
+# ---------------------------------------------------------------------------
+# H8: Minimal base images dramatically reduce false positive surface
+# ---------------------------------------------------------------------------
+
+class TestMinimalImageSurface:
+    """With chainguard/glibc-dynamic, total component counts should be
+    in the tens, not thousands. Language dependencies become a significant
+    fraction of the SBOM rather than a rounding error."""
+
+    @pytest.mark.parametrize("image", ["go-app", "rust-app", "rust-app-auditable"])
+    def test_total_components_under_50(self, image):
+        all_purls = get_purls(image, "syft")
+        assert len(all_purls) < 50, (
+            f"Expected minimal component count, got {len(all_purls)}"
+        )
+
+    def test_go_language_deps_are_meaningful_fraction(self):
+        """With minimal base, Go modules should be a visible share of the SBOM."""
+        all_purls = get_purls("go-app", "syft")
+        go_purls = get_purls_by_type("go-app", "syft", "pkg:golang/")
+        if len(all_purls) == 0:
+            pytest.skip("No Syft output")
+        ratio = len(go_purls) / len(all_purls)
+        assert ratio > 0.05, (
+            f"Go modules are {ratio:.1%} of SBOM ({len(go_purls)}/{len(all_purls)}). "
+            f"Expected >5% with minimal base image."
+        )
+
+    def test_rust_auditable_crates_are_meaningful_fraction(self):
+        """With minimal base, Cargo crates should be a visible share of the SBOM."""
         all_purls = get_purls("rust-app-auditable", "syft")
-        deb_purls = [p for p in all_purls if p.startswith("pkg:deb/")]
-        cargo_purls = [p for p in all_purls if p.startswith("pkg:cargo/")]
-        assert len(deb_purls) > len(cargo_purls) * 5, (
-            f"Expected Debian packages to vastly outnumber Cargo crates. "
-            f"deb={len(deb_purls)}, cargo={len(cargo_purls)}"
+        cargo_purls = get_purls_by_type("rust-app-auditable", "syft", "pkg:cargo/")
+        if len(all_purls) == 0:
+            pytest.skip("No Syft output")
+        ratio = len(cargo_purls) / len(all_purls)
+        assert ratio > 0.2, (
+            f"Cargo crates are {ratio:.1%} of SBOM "
+            f"({len(cargo_purls)}/{len(all_purls)}). "
+            f"Expected >20% with minimal base image."
         )

@@ -79,9 +79,8 @@ jobs:
               echo "no cargo-auditable section" > results/${{ matrix.image }}/auditable-check.txt
           fi
 
-          # List dynamically linked libraries
-          docker run --rm --entrypoint ldd ${{ matrix.image }}:latest \
-            /usr/local/bin/$(echo ${{ matrix.image }} | sed 's/-auditable//') \
+          # List dynamically linked libraries (readelf since Chainguard has no ldd)
+          readelf -d ./binary 2>/dev/null | grep NEEDED \
             > results/${{ matrix.image }}/ldd.txt 2>&1 || true
 
           docker rm "$container_id"
@@ -271,9 +270,9 @@ jobs:
           echo "# SBOM Experiment Results" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "## Images scanned" >> $GITHUB_STEP_SUMMARY
-          echo "- **go-app**: Go binary with CGO + OpenSSL" >> $GITHUB_STEP_SUMMARY
-          echo "- **rust-app**: Rust binary (standard build)" >> $GITHUB_STEP_SUMMARY
-          echo "- **rust-app-auditable**: Rust binary (cargo-auditable)" >> $GITHUB_STEP_SUMMARY
+          echo "- **go-app**: Go binary with CGO + OpenSSL on chainguard/glibc-dynamic" >> $GITHUB_STEP_SUMMARY
+          echo "- **rust-app**: Rust binary (standard build) on chainguard/glibc-dynamic" >> $GITHUB_STEP_SUMMARY
+          echo "- **rust-app-auditable**: Rust binary (cargo-auditable) on chainguard/glibc-dynamic" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
           for dir in results/results-*/; do
