@@ -22,10 +22,9 @@ RUN witness run \
     -- \
     cargo auditable build --release
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libssl3 ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+FROM chainguard/glibc-dynamic:latest
+COPY --from=builder /usr/lib/x86_64-linux-gnu/libssl.so.3 /usr/lib/libssl.so.3
+COPY --from=builder /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/lib/libcrypto.so.3
 COPY --from=builder /src/rust-app/target/release/rust-app /usr/local/bin/rust-app
 COPY --from=builder /tmp/build-attestation.json /var/attestations/build.json
 COPY --from=builder /tmp/witness-pub.pem /var/attestations/witness-pub.pem
